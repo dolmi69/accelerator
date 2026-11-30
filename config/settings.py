@@ -16,13 +16,17 @@ load_dotenv(BASE_DIR / ".env")
 # забытая переменная больше не открывает отладочные страницы и общий ключ.
 RUN_BY_MANAGE = Path(sys.argv[0]).name == "manage.py"
 DEBUG = os.getenv("DJANGO_DEBUG", "1" if RUN_BY_MANAGE else "0") == "1"
+DEVELOPMENT_SECRET_KEY = "django-insecure-local-development-only-change-before-deploy"
+UNSAFE_SECRET_KEYS = {DEVELOPMENT_SECRET_KEY, "replace-with-a-long-random-secret"}
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "")
 if not SECRET_KEY:
     if DEBUG:
-        SECRET_KEY = "django-insecure-local-development-only-change-before-deploy"
+        SECRET_KEY = DEVELOPMENT_SECRET_KEY
     else:
         raise RuntimeError("DJANGO_SECRET_KEY must be set when DJANGO_DEBUG=0 "
                            "(a server started without DJANGO_DEBUG=1 runs in production mode)")
+if not DEBUG and SECRET_KEY in UNSAFE_SECRET_KEYS:
+    raise RuntimeError("Set a production DJANGO_SECRET_KEY.")
 
 ALLOWED_HOSTS = [
     host.strip()

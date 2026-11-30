@@ -8,8 +8,8 @@ m/44'/195'/0'/0). Приватный ключ серверу не нужен: п
 а нам нужны лишь нежёсткие дочерние ключи и адрес. Корректность закреплена тестами
 на известных адресах.
 
-Основной адрес приёма — PAYMENTS_RECEIVE_INDEX (по умолчанию 0). Один адрес на все
-пополнения; их различают по ожидаемой сумме.
+Старый общий адрес — прямой дочерний ключ. Для новых счетов используется
+отдельная ветка m/44'/195'/0'/0/1/<id счёта>.
 """
 
 import hashlib
@@ -204,6 +204,10 @@ def derive_tron_address(index: int) -> str:
     """Tron-адрес приёма (base58check) для индекса деривации."""
     chain_code, public_key = _parse_xpub(_xpub())
     _, child = _child_public(chain_code, public_key, index)
+    return _tron_address(child)
+
+
+def _tron_address(child: bytes) -> str:
     x, y = _decompress(child)
     payload = b"\x41" + keccak256(x.to_bytes(32, "big") + y.to_bytes(32, "big"))[12:]
     return _b58check_encode(payload)
@@ -212,3 +216,13 @@ def derive_tron_address(index: int) -> str:
 def receiving_address() -> str:
     """Основной адрес приёма (индекс PAYMENTS_RECEIVE_INDEX)."""
     return derive_tron_address(int(settings.PAYMENTS_RECEIVE_INDEX))
+
+
+def deposit_address(index: int) -> str:
+    """Адрес нового счёта в отдельной ветке; индекс остаётся в базе."""
+    if not 0 < index < 2**31:
+        raise ValueError("Недопустимый индекс адреса пополнения")
+    chain_code, public_key = _parse_xpub(_xpub())
+    deposit_chain, deposit_key = _child_public(chain_code, public_key, 1)
+    _, child = _child_public(deposit_chain, deposit_key, index)
+    return _tron_address(child)

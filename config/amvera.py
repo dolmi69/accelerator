@@ -3,6 +3,8 @@ from .settings import *  # noqa: F403
 from urllib.parse import urlsplit
 
 DEBUG = False
+if SECRET_KEY in UNSAFE_SECRET_KEYS:
+    raise RuntimeError("Set a production DJANGO_SECRET_KEY for Amvera.")
 if TELEGRAM_MINI_APP_URL:
     public_host = urlsplit(TELEGRAM_MINI_APP_URL).hostname
     if public_host:

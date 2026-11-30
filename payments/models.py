@@ -1,9 +1,4 @@
-"""Пополнения на ОДИН основной адрес и баланс пользователя.
-
-Все пополнения приходят на один адрес кошелька. Чтобы понять, кому зачислить,
-каждому пополнению назначается ожидаемая сумма; поллер сверяет входящие
-переводы с ожидаемыми суммами и увеличивает баланс пользователя.
-"""
+"""Счета на пополнение и баланс пользователя."""
 
 import uuid
 from decimal import Decimal
@@ -43,8 +38,14 @@ class Balance(models.Model):
         return format(Decimal(self.amount).normalize(), "f")
 
 
+class DepositAddress(models.Model):
+    """Резервирует индекс адреса и хранит идентификатор зачисленного перевода."""
+
+    txid = models.CharField(max_length=128, unique=True, null=True, blank=True)
+
+
 class Invoice(models.Model):
-    """Одно пополнение баланса. Все идут на один основной адрес."""
+    """Счёт на пополнение. Старые счета на общий адрес требуют ручной сверки."""
 
     class Status(models.TextChoices):
         NEW = "new", "Создан"
@@ -67,6 +68,7 @@ class Invoice(models.Model):
     network = models.CharField("Сеть", max_length=16, default="tron")
     asset = models.CharField("Актив", max_length=16, default="USDT")
     address = models.CharField("Адрес для оплаты", max_length=64)
+    deposit = models.OneToOneField(DepositAddress, on_delete=models.PROTECT, null=True, blank=True)
 
     amount_expected = models.DecimalField("Сумма к оплате", max_digits=18, decimal_places=6)
     amount_received = models.DecimalField("Получено", max_digits=18, decimal_places=6, default=0)
@@ -83,6 +85,10 @@ class Invoice(models.Model):
         ordering = ("-created_at",)
         verbose_name = "Пополнение"
         verbose_name_plural = "Пополнения"
+        constraints = [
+            models.UniqueConstraint(fields=("address",), condition=models.Q(deposit__isnull=False),
+                                    name="payments_unique_deposit_address"),
+        ]
 
     def __str__(self):
         return f"{self.order_id} · {self.amount_expected} {self.asset} · {self.get_status_display()}"

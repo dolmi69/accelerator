@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.amvera")
-os.environ.setdefault("DJANGO_DEBUG", "0")
+os.environ["DJANGO_DEBUG"] = "0"
 role = os.environ.get("BRUNOLAB_SERVICE", "web")
 if role == "bot":
     os.execv(sys.executable, [sys.executable, "manage.py", "run_telegram_bot"])

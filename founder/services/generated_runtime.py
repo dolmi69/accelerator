@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -51,23 +52,73 @@ def status(startup_id):
     return state if _healthy(state, startup_id) else None
 
 
+def _process_command(pid):
+    result = subprocess.run(
+        ['/bin/ps', '-p', str(pid), '-o', 'stat=', '-o', 'command='],
+        capture_output=True, text=True, timeout=2,
+    )
+    parts = result.stdout.strip().split(None, 1)
+    if parts and not parts[0].startswith('Z'):
+        return parts[1] if len(parts) > 1 else '?'
+    if result.returncode not in (0, 1) or result.stderr.strip():
+        from founder.services.django_builder import BuilderError
+        raise BuilderError('Не удалось проверить процесс сайта.')
+    return ''
+
+
+def stop_process(pid, worker_path):
+    from founder.services.django_builder import BuilderError
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        command = _process_command(pid)
+        if not command:
+            return
+        if worker_path not in command:
+            raise BuilderError('Не удалось подтвердить остановку исполнителя сайта.')
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            return
+        for _ in range(20):
+            time.sleep(.05)
+            if not _process_command(pid):
+                return
+    raise BuilderError('Исполнитель сайта ещё завершается. Повторите попытку.')
+
+
 def stop_unlocked(startup_id):
     state = _state(startup_id)
     if state:
-        # State is outside the child's sandbox. Also verify its command if the
-        # app is stuck and cannot answer health requests; never kill reused PIDs.
-        command = subprocess.run(['ps', '-p', str(state['pid']), '-o', 'command='], capture_output=True, text=True).stdout
-        marker = str(_directory(startup_id) / 'generated-projects') + '/'
-        if marker in command and 'start.py' in command:
-            try:
-                os.kill(state['pid'], signal.SIGTERM)
-                for _ in range(20):
-                    time.sleep(.05)
-                    os.kill(state['pid'], 0)
-                os.kill(state['pid'], signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        worker = _directory(startup_id) / 'generated-projects' / state['version_id'] / 'start.py'
+        stop_process(state['pid'], str(worker))
     (_directory(startup_id) / 'generated-state.json').unlink(missing_ok=True)
+
+
+def check_data_directory(data):
+    """Validate the worker's data directory without resolving symlinks."""
+    from founder.services.django_builder import BuilderError
+
+    try:
+        info = data.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        raise BuilderError('Каталог данных сайта имеет недопустимый формат.')
+
+
+def check_database(database):
+    """Check every SQLite file before privileged I/O. Stop the worker first."""
+    from founder.services.django_builder import BuilderError
+
+    check_data_directory(database.parent)
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        file = database.with_name(database.name + suffix)
+        try:
+            info = file.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 128 * 1024 * 1024:
+            raise BuilderError('База сайта имеет недопустимый формат или превышает лимит BrunoHost.')
 
 
 def sandbox_profile(project, interpreter, port):
@@ -131,8 +182,10 @@ def start(version, *, launcher_origin=None, return_path=None, selection_token=No
         project = _directory(runtime_id) / 'generated-projects' / str(version.pk)
         project.mkdir(parents=True, exist_ok=True)
         data = project / 'data'
+        check_data_directory(data)
         data.mkdir(exist_ok=True)
         database = data / 'data.sqlite3'
+        check_database(database)
         if not database.exists():
             # An owner may save several manual versions before running one.
             # Find the nearest launched ancestor instead of starting an empty DB.
@@ -141,6 +194,7 @@ def start(version, *, launcher_origin=None, return_path=None, selection_token=No
             while ancestor and ancestor.kind == 'generated' and ancestor.pk not in seen and len(seen) < 100:
                 seen.add(ancestor.pk)
                 source_db = _directory(runtime_id) / 'generated-projects' / str(ancestor.pk) / 'data' / 'data.sqlite3'
+                check_database(source_db)
                 if source_db.is_file():
                     with sqlite3.connect(f'{source_db.as_uri()}?mode=ro', uri=True) as source_connection, sqlite3.connect(database) as target:
                         source_connection.backup(target)
@@ -165,7 +219,7 @@ def start(version, *, launcher_origin=None, return_path=None, selection_token=No
         # A failed import may modify its database; preserve it for recovery.
         backup = _directory(runtime_id) / 'generated-start-backup.sqlite3'
         if database.exists():
-            with sqlite3.connect(database) as source_connection, sqlite3.connect(backup) as target:
+            with sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True) as source_connection, sqlite3.connect(backup) as target:
                 source_connection.backup(target)
         with (_directory(runtime_id) / 'generated.log').open('wb') as log:
             process = subprocess.Popen(['/usr/bin/sandbox-exec', '-f', str(profile), interpreter, '-I', '-S',
@@ -186,6 +240,7 @@ def start(version, *, launcher_origin=None, return_path=None, selection_token=No
             process.kill()
         process.wait(timeout=5)
         (_directory(runtime_id) / 'generated-state.json').unlink(missing_ok=True)
+        check_data_directory(data)
         if backup.exists():
             for suffix in ('', '-wal', '-shm', '-journal'):
                 Path(str(database) + suffix).unlink(missing_ok=True)

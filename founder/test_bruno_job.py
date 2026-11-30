@@ -1,7 +1,9 @@
 """«Бруно работает»: страницы видят долгий AI-запрос; экономика вводится на странице рынка; чтение страниц."""
 import json
+import socket
 from unittest.mock import patch
 
+import httpx
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -133,6 +135,24 @@ class PageReadingTests(TestCase):
         for url in ("http://127.0.0.1/", "http://localhost:8000/admin/", "http://169.254.169.254/latest/",
                     "http://10.0.0.5/", "file:///etc/passwd", "https://example.com:8443/"):
             self.assertFalse(web_search._public_url(url), url)
+
+    def test_page_connects_to_the_validated_address_and_preserves_tls_name(self):
+        original = "https://example.com/prices"
+        records = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 0))]
+        response = httpx.Response(200, headers={"Content-Type": "text/html"},
+                                  stream=httpx.ByteStream(b"<h1>Prices</h1>"),
+                                  request=httpx.Request("GET", original))
+        with patch.object(web_search.socket, "getaddrinfo", return_value=records) as resolve:
+            with patch.object(web_search.httpx, "Client") as client:
+                stream = client.return_value.__enter__.return_value.stream
+                stream.return_value.__enter__.return_value = response
+                self.assertEqual(web_search._read_direct(original), "Prices")
+                request = stream.call_args
+                self.assertEqual(str(request.args[1]), "https://1.1.1.1/prices")
+                self.assertEqual(request.kwargs["headers"]["Host"], "example.com")
+                self.assertEqual(request.kwargs["extensions"]["sni_hostname"], "example.com")
+                self.assertFalse(client.call_args.kwargs["trust_env"])
+        resolve.assert_called_once()
 
     def test_visible_text_is_extracted_without_scripts(self):
         body = ('<html><head><meta name="description" content="Кофе для студентов"><style>.a{}</style>'

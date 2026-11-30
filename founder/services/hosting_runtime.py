@@ -8,10 +8,8 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import sqlite3
-import stat
 import subprocess
 import sys
 import time
@@ -20,7 +18,8 @@ import httpx
 from django.conf import settings
 from runtime_support import file_lock
 from founder.services.generated_backend import validate_files
-from founder.services.generated_runtime import available, sandbox_profile
+from founder.services.generated_runtime import available, check_data_directory, sandbox_profile, stop_process
+from founder.services.generated_runtime import check_database as _checked_database
 from founder.services.django_builder import BuilderError
 
 
@@ -71,50 +70,12 @@ def _stop(site):
             if result.returncode and b'No such container' not in result.stderr and b'No such object' not in result.stderr:
                 raise BuilderError('Не удалось остановить исполнитель сайта. Проверьте соединение с Docker.')
         elif type(state.get('pid')) is int and state['pid'] > 1:
-            details = subprocess.run(['ps', '-p', str(state['pid']), '-o', 'stat=', '-o', 'command='], capture_output=True, text=True).stdout.strip().split(None, 1)
-            command = details[1] if len(details) > 1 and not details[0].startswith('Z') else ''
-            # PID may have been reused after a restart.
-            if str(directory(site) / 'app' / 'start.py') in command:
-                try:
-                    os.kill(state['pid'], signal.SIGTERM)
-                    deadline = time.monotonic() + 1
-                    while time.monotonic() < deadline:
-                        os.kill(state['pid'], 0)
-                        time.sleep(.05)
-                    os.kill(state['pid'], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                for _ in range(20):
-                    process_status = subprocess.run(['ps', '-p', str(state['pid']), '-o', 'stat='], capture_output=True, text=True).stdout.strip()
-                    if not process_status or process_status.startswith('Z'):
-                        break
-                    time.sleep(.05)
-                else:
-                    raise BuilderError('Исполнитель сайта ещё завершается. Повторите попытку.')
-            elif command.strip():
-                # A worker may exec() another program. Do not touch its data or
-                # forget its PID while a process we cannot identify is alive.
-                raise BuilderError('Не удалось подтвердить остановку исполнителя сайта.')
+            stop_process(state['pid'], str(directory(site) / 'app' / 'start.py'))
     (directory(site) / 'state.json').unlink(missing_ok=True)
 
 
-def _checked_database(database):
-    """Untrusted apps can create symlinks even when they cannot read targets.
-
-    Never let the privileged SQLite backup follow a link to the platform DB or
-    its WAL/SHM files. Caller must first stop the isolated worker.
-    """
-    for suffix in ('', '-wal', '-shm', '-journal'):
-        file = Path(str(database) + suffix)
-        try:
-            info = file.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 128 * 1024 * 1024:
-            raise BuilderError('База сайта имеет недопустимый формат или превышает лимит BrunoHost.')
-
-
 def _restore_database(database, backup):
+    check_data_directory(database.parent)
     for suffix in ('', '-wal', '-shm', '-journal'):
         Path(str(database) + suffix).unlink(missing_ok=True)
     if backup.exists():
@@ -166,6 +127,7 @@ def ensure(site):
         app = folder / 'app'
         app.mkdir(parents=True, exist_ok=True)
         data = app / 'data'
+        check_data_directory(data)
         data.mkdir(exist_ok=True)
         database = data / 'data.sqlite3'
         backup = folder / 'start-backup.sqlite3'

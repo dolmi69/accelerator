@@ -3,29 +3,36 @@
 {% block title %}Счёт {{ invoice.order_id }} · BrunoLab{% endblock %}
 {% block content %}
 <section class="pay-card-wrap">
-  <div class="pay-card" id="invoice-card" data-status-url="{% url 'invoice_status' invoice.id %}"
-       data-confirmations="{{ required }}">
+  <div class="pay-card" id="invoice-card"{% if can_pay %} data-status-url="{% url 'invoice_status' invoice.id %}"{% endif %}>
     <span class="eyebrow">СЧЁТ {{ invoice.order_id }}</span>
     <h1>{{ invoice.amount_expected_text }} USDT</h1>
     {% if invoice.description %}<p class="pay-lead">{{ invoice.description }}</p>{% endif %}
 
-    <div class="pay-qr"><img src="{% url 'invoice_qr' invoice.id %}" alt="QR-код адреса" width="220" height="220"></div>
+    {% if can_pay %}
+    <div data-payment-address>
+      <div class="pay-qr"><img src="{% url 'invoice_qr' invoice.id %}" alt="QR-код адреса" width="220" height="220"></div>
 
-    <p class="pay-label">Адрес (сеть Tron / TRC-20)</p>
-    <code class="pay-address" id="pay-address">{{ invoice.address }}</code>
+      <p class="pay-label">Адрес (сеть Tron / TRC-20)</p>
+      <code class="pay-address" id="pay-address">{{ invoice.address }}</code>
+    </div>
+    {% endif %}
 
     <div class="pay-status">
       {% if invoice.is_paid %}
         <span class="pay-badge pay-badge-paid" data-badge>Оплачено</span>
-      {% else %}
+      {% elif can_pay %}
         <span class="pay-badge pay-badge-wait" data-badge>Ожидаем оплату</span>
+      {% else %}
+        <span class="pay-badge pay-badge-expired" data-badge>Счёт закрыт для оплаты</span>
       {% endif %}
     </div>
 
-    <p class="pay-hint" data-hint>
+    {% if can_pay %}<p class="pay-hint" data-hint>
       Отправьте ровно {{ invoice.amount_expected_text }} USDT (TRC-20) на этот адрес.
-      Деньги зачислятся после {{ required }} подтверждений сети.
-    </p>
+      Сумма зачислится после подтверждения перевода сетью.
+    </p>{% elif not invoice.is_paid %}
+      <p class="pay-hint">Если перевод уже отправлен, сохраните его идентификатор для сверки.</p>
+    {% endif %}
     <p class="pay-order">Номер пополнения: {{ invoice.order_id }}, <a href="{% url 'payments_wallet' %}">← К балансу</a></p>
   </div>
 </section>
@@ -52,7 +59,7 @@
 <script>
 (function () {
   var card = document.getElementById('invoice-card');
-  if (!card || {{ invoice.is_paid|yesno:"true,false" }}) return;
+  if (!card || !card.hasAttribute('data-status-url')) return;
   var url = card.getAttribute('data-status-url');
   var timer;
 
@@ -68,11 +75,14 @@
         if (!data) return;
         if (data.is_paid) {
           setBadge('pay-badge-paid', 'Оплачено');
+          card.querySelector('[data-payment-address]').hidden = true;
           var hint = card.querySelector('[data-hint]');
           if (hint) hint.textContent = 'Оплата получена.';
           clearInterval(timer);
         } else if (data.status === 'expired') {
           setBadge('pay-badge-expired', 'Счёт истёк');
+          card.querySelector('[data-payment-address]').hidden = true;
+          card.querySelector('[data-hint]').textContent = 'Если перевод уже отправлен, сохраните его идентификатор для сверки.';
           clearInterval(timer);
         }
       })

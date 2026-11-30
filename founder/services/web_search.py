@@ -8,10 +8,13 @@ Exa — основной поиск: публичный MCP mcp.exa.ai отве�
 """
 
 import html
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from urllib.parse import parse_qs, unquote, urlparse
@@ -53,7 +56,7 @@ class SearchResult:
         return {**asdict(self), "domain": self.domain}
 
 
-CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​-‏ -‮﻿]")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u2028-\u202e\ufeff]")
 TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -65,10 +68,14 @@ def _clean(text, limit):
 def _safe_url(url):
     """Только http(s): ссылка попадёт в шаблон, javascript: и прочее не пропускаем."""
     url = str(url or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
         return ""
-    return url[:500]
+    if (len(url) > 500 or parsed.scheme not in ("http", "https")
+            or not parsed.hostname or parsed.username is not None or parsed.password is not None):
+        return ""
+    return url
 
 
 def _result(title, url, snippet, published=""):
@@ -291,24 +298,37 @@ PAGE_LIMIT = 2500
 PAGE_BYTES = 1_500_000
 PAGE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 PAGE_REDIRECTS = 3
+IPV6_GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 DROP_BLOCKS_RE = re.compile(r"<(script|style|noscript|svg|template|iframe)\b[\s\S]*?</\1>", re.IGNORECASE)
 HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 META_DESCRIPTION_RE = re.compile(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)', re.IGNORECASE)
 
 
-def _public_url(url):
-    """Адрес ведёт в интернет, а не на сервер и не в локальную сеть: иначе чтение страницы стало бы SSRF."""
-    import ipaddress
-    import socket
-
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port not in (None, 80, 443):
-        return False
+def _public_address(url):
+    """Choose a vetted IP and use it for the connection without resolving again."""
+    safe_url = _safe_url(url)
+    if not safe_url:
+        return None
     try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, None)}
-    except OSError:
-        return False
-    return bool(addresses) and all(ipaddress.ip_address(address.split("%")[0]).is_global for address in addresses)
+        parsed = httpx.URL(safe_url)
+        if parsed.port not in (None, 80, 443):
+            return None
+        records = socket.getaddrinfo(parsed.raw_host.decode("ascii"), None, type=socket.SOCK_STREAM)
+        addresses = list(dict.fromkeys(ipaddress.ip_address(item[4][0]) for item in records))
+    except (OSError, ValueError, httpx.InvalidURL):
+        return None
+    if not addresses or any(
+        not address.is_global or address.is_multicast or address.is_reserved
+        or (address.version == 6 and (address not in IPV6_GLOBAL_UNICAST
+            or address.scope_id is not None or address.sixtofour is not None or address.teredo is not None))
+        for address in addresses
+    ):
+        return None
+    return str(next((address for address in addresses if address.version == 4), addresses[0]))
+
+
+def _public_url(url):
+    return _public_address(url) is not None
 
 
 def html_text(body, limit=PAGE_LIMIT):
@@ -319,39 +339,57 @@ def html_text(body, limit=PAGE_LIMIT):
     return _clean(((description.group(1) + ". ") if description else "") + text, limit)
 
 
+def _bounded_page(response):
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return ""
+    chunks, size = [], 0
+    deadline = time.monotonic() + 15
+    for chunk in response.iter_raw():
+        if time.monotonic() >= deadline:
+            return ""
+        chunks.append(chunk[:PAGE_BYTES - size])
+        size += len(chunk)
+        if size >= PAGE_BYTES:
+            break
+    return b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+
+
 def _read_direct(url):
     """Сами скачиваем страницу: перенаправления проверяем вручную, размер ограничен."""
     for _ in range(PAGE_REDIRECTS + 1):
-        if not _public_url(url):
+        address = _public_address(url)
+        if address is None:
             return ""
-        with httpx.stream("GET", url, timeout=PAGE_TIMEOUT, follow_redirects=False,
-                          headers={"User-Agent": USER_AGENT, "Accept": "text/html"}) as response:
+        origin = httpx.URL(url)
+        host = origin.raw_host.decode("ascii")
+        with httpx.Client(timeout=PAGE_TIMEOUT, trust_env=False) as client, client.stream(
+            "GET", origin.copy_with(host=address), extensions={"sni_hostname": host},
+            headers={"Host": origin.netloc.decode("ascii"), "User-Agent": USER_AGENT,
+                     "Accept": "text/html", "Accept-Encoding": "identity"},
+        ) as response:
             if response.is_redirect:
-                url = _safe_url(str(response.next_request.url)) if response.next_request else ""
+                location = response.headers.get("location")
+                url = _safe_url(str(origin.join(location))) if location else ""
                 if not url:
                     return ""
                 continue
             response.raise_for_status()
             if "html" not in response.headers.get("content-type", ""):
                 return ""
-            chunks, size = [], 0
-            for chunk in response.iter_bytes():
-                chunks.append(chunk)
-                size += len(chunk)
-                if size > PAGE_BYTES:
-                    break
-            encoding = response.encoding or "utf-8"
-        return html_text(b"".join(chunks).decode(encoding, errors="replace"))
+            return html_text(_bounded_page(response))
     return ""
 
 
 def _read_jina(url):
     """Jina Reader отдаёт текст страницы без разметки. Без ключа с некоторых сетей отвечает 401."""
-    response = httpx.get(JINA_URL + url, timeout=PAGE_TIMEOUT, headers={
+    if not _public_url(url):
+        return ""
+    with httpx.stream("GET", JINA_URL + url, timeout=PAGE_TIMEOUT, trust_env=False, headers={
         "Authorization": f"Bearer {os.getenv('JINA_API_KEY', '')}", "X-Return-Format": "text",
-        "User-Agent": USER_AGENT})
-    response.raise_for_status()
-    return _clean(response.text, PAGE_LIMIT)
+        "User-Agent": USER_AGENT, "Accept-Encoding": "identity",
+    }) as response:
+        response.raise_for_status()
+        return _clean(_bounded_page(response), PAGE_LIMIT)
 
 
 def read_page(url):
@@ -363,7 +401,7 @@ def read_page(url):
     for reader in readers:
         try:
             text = reader(url)
-        except (httpx.HTTPError, ValueError, UnicodeError, LookupError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, LookupError) as exc:
             logger.info("Page read failed: reader=%s error=%s", reader.__name__, type(exc).__name__)
             continue
         if len(text) > 200:

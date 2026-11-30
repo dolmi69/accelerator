@@ -29,11 +29,15 @@ def fetch_incoming_usdt(address: str, *, limit: int = 50) -> list[dict]:
     params = {
         "limit": limit,
         "only_to": "true",
+        "only_confirmed": "true",
         "contract_address": settings.PAYMENTS_USDT_CONTRACT,
     }
     try:
         resp = httpx.get(url, params=params, headers=_headers(), timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise TronGridError(str(exc)) from exc
-    return resp.json().get("data", [])
+        payload = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise TronGridError("Не удалось получить подтверждённые переводы.") from exc
+    if not isinstance(payload, dict) or payload.get("success") is not True or not isinstance(payload.get("data"), list):
+        raise TronGridError("Неожиданный ответ TronGrid.")
+    return payload["data"]
